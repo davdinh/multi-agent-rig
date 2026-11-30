@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# rig: one command for the whole multi-agent rig.   Run "rig help".
+set -uo pipefail
+# shellcheck source-path=SCRIPTDIR
+
+RIG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=env.sh
+. "$RIG/env.sh"
+OBS="$RIG/observability"
+URL="http://localhost:5173"
+
+up() { curl -s -o /dev/null --max-time 2 "$1"; }
+
+cmd_help() {
+  cat <<'EOF'
+rig <word>
+
+  start                start the dashboard, then Claude in tmux (practice repo)
+  start dashboard      start only the dashboard
+  stop                 stop everything, keep the event history
+  restart              stop, then start
+  status               what is running, event count, hooked projects
+  open                 open the dashboard in your browser
+  attach               re-attach to the running Claude tmux session
+  team "<task>"        print a ready-to-paste agent-team prompt
+  add [--strict] <folder> [name]
+                       hook a project into the dashboard; --strict also adds deny rules
+                       (no ssh, sudo, gh, curl, git push, rm -rf, reading ~/.ssh or .env)
+  work <repo> "<task or brief.md>"
+                       private clone + worktree + strict settings, then start the orchestrator
+  audit <app-name>     summarize what the agents did for one project (from the dashboard)
+  reauthor <clone> <branch> "<Name>" "<email>"
+                       copy a branch with the commits re-authored (contents verified identical)
+  test                 check the guardrail hooks (and event delivery if the dashboard is up)
+  logs                 follow the dashboard output
+  clear                erase dashboard history (asks first)
+  help                 this text
+
+Docs: see the kit's README.md and docs/ folder.
+EOF
+}
+
+cmd_start() { exec bash "$RIG/start-rig.sh" "$@"; }
+cmd_stop()  { bash "$RIG/stop-rig.sh"; }
+
+cmd_status() {
+  echo "== sessions"; tmux ls 2>/dev/null || echo "  none (rig is stopped)"
+  echo "== dashboard"
+  if up http://localhost:4000/health; then echo "  server  UP   http://localhost:4000"; else echo "  server  down"; fi
+  if up "$URL/"; then echo "  client  UP   $URL"; else echo "  client  down"; fi
+  if up http://localhost:4000/health; then
+    n=$(curl -s --max-time 5 "http://localhost:4000/events/recent?limit=300" | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null)
+    echo "  events  ${n:-?} (latest 300 shown)"
+  fi
+  echo "== hooked projects"
+  if [ -f "$RIG/hooked-projects.txt" ]; then sed 's#^#  #' "$RIG/hooked-projects.txt"; else echo "  none yet (rig add <folder>)"; fi
+}
+
+cmd_open() {
+  up "$URL/" || { echo "Dashboard is not running. Try: rig start dashboard"; exit 1; }
+  if command -v explorer.exe >/dev/null 2>&1; then explorer.exe "$URL" >/dev/null 2>&1
+  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$URL" >/dev/null 2>&1
+  else echo "Open $URL in your browser."; return 0; fi
+  echo "Opened $URL"
+}
+
+cmd_attach() {
+  tmux has-session -t rig 2>/dev/null || { echo "No Claude session. Try: rig start"; exit 1; }
+  exec tmux attach -t rig
+}
+
+cmd_team() {
+  local task="${1:-<describe the work>}"
+  cat <<EOF
+Paste this into Claude (use Haiku teammates for tests; give each its own files):
+
+Build a new agent team of 2 Haiku teammates. Task: $task
+Split the work so each teammate edits only its own files. Do not touch any other files. Do not commit.
+EOF
+}
+
+cmd_add() {
+  local strict="no"; local args=()
+  for a in "$@"; do if [ "$a" = "--strict" ]; then strict="strict"; else args+=("$a"); fi; done
+  set -- "${args[@]+"${args[@]}"}"
+  local dir="${1:-}"; local name="${2:-}"
+  [ -n "$dir" ] || { echo "Usage: rig add [--strict] <folder> [name]"; exit 1; }
+  dir="$(cd "$dir" 2>/dev/null && pwd)" || { echo "Folder not found: $1"; exit 1; }
+  [ -n "$name" ] || name="$(basename "$dir")"
+  mkdir -p "$dir/.claude"
+  python3 - "$dir/.claude/settings.json" "$name" "$OBS/.claude/hooks" "$strict" "$RIG" <<'PY' || exit 1
+import json, os, shutil, sys, time
+path, name, hooks_dir, strict, rig_home = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "strict", sys.argv[5]
+data = {}
+if os.path.exists(path):
+    with open(path) as f:
+        data = json.load(f)
+    shutil.copy(path, path + ".bak-" + time.strftime("%Y%m%d-%H%M%S"))
+env = data.setdefault("env", {})
+for k, v in {
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
+    "CLAUDE_HOOKS_LOG_DIR": rig_home + "/logs",
+    "UV_SYSTEM_CERTS": "1",
+    "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
+}.items():
+    env.setdefault(k, v)
+data.setdefault("teammateMode", "auto")
+tool_events = {"PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "SubagentStart"}
+events = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+          "PostToolUseFailure", "PermissionRequest", "Notification", "SubagentStart",
+          "SubagentStop", "Stop", "PreCompact"]
+hooks = data.setdefault("hooks", {})
+added = 0
+for ev in events:
+    groups = hooks.setdefault(ev, [])
+    existing = [h.get("command", "") for g in groups for h in g.get("hooks", [])]
+    cmds = []
+    if ev == "PreToolUse" and not any("pre_tool_use.py" in c for c in existing):
+        cmds.append(f"uv run {hooks_dir}/pre_tool_use.py")
+    if not any("send_event.py" in c for c in existing):
+        cmds.append(f"uv run {hooks_dir}/send_event.py --source-app {name} --event-type {ev}")
+    if cmds:
+        group = {"hooks": [{"type": "command", "command": c} for c in cmds]}
+        if ev in tool_events:
+            group = {"matcher": "", **group}
+        groups.append(group)
+        added += len(cmds)
+if strict:
+    DENY = [
+        "Bash(ssh:*)", "Bash(ssh *)", "Bash(scp:*)", "Bash(scp *)", "Bash(sftp:*)", "Bash(sftp *)",
+        "Bash(sudo:*)", "Bash(sudo *)", "Bash(gh:*)", "Bash(gh *)",
+        "Bash(curl:*)", "Bash(curl *)", "Bash(wget:*)", "Bash(wget *)",
+        "Bash(git push:*)", "Bash(git push *)",
+        "Bash(git remote add:*)", "Bash(git remote add *)",
+        "Bash(git remote set-url:*)", "Bash(git remote set-url *)",
+        "Bash(rm -rf:*)", "Bash(rm -rf *)",
+        "Read(~/.ssh/**)", "Read(**/.env)",
+    ]
+    ALLOW = [
+        "Bash(bash tests/*)", "Bash(shellcheck *)", "Bash(git status*)", "Bash(git diff*)",
+        "Bash(git log*)", "Bash(git show*)", "Bash(git add *)", "Bash(git commit *)",
+        "Bash(git rev-parse *)", "Bash(git branch --show-current)", "Bash(git remote -v)",
+        "Bash(ls*)", "Bash(wc *)",
+    ]
+    perms = data.setdefault("permissions", {})
+    perms.setdefault("defaultMode", "acceptEdits")
+    for key, rules in (("deny", DENY), ("allow", ALLOW)):
+        cur = perms.setdefault(key, [])
+        for r in rules:
+            if r not in cur:
+                cur.append(r)
+with open(path, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+print(f"settings written: {path} ({added} hook entries added, existing entries kept; strict={strict})")
+PY
+  touch "$RIG/hooked-projects.txt"
+  grep -qF "$dir  (" "$RIG/hooked-projects.txt" || echo "$dir  (source-app: $name)" >> "$RIG/hooked-projects.txt"
+  echo "Start Claude in $dir (inside tmux) and events will appear under '$name' at $URL"
+}
+
+cmd_work() {
+  local src="${1:-}"; local task="${2:-}"
+  if [ -z "$src" ] || [ -z "$task" ]; then echo 'Usage: rig work <repo-folder> "<task text, or path to a brief .md file>"'; exit 1; fi
+  src="$(cd "$src" 2>/dev/null && pwd)" || { echo "Folder not found: $1"; exit 1; }
+  git -C "$src" rev-parse --git-dir >/dev/null 2>&1 || { echo "Not a git repo: $src"; exit 1; }
+  local name; name="$(basename "$src")"
+  local base="$RIG/work/$name"
+  mkdir -p "$RIG/work" "$RIG/reports"
+
+  # 1. Private clone (committed history only). No remote, so nothing can be pushed.
+  if [ ! -d "$base/.git" ]; then
+    git clone -q "$src" "$base" || { echo "Clone failed"; exit 1; }
+    git -C "$base" remote remove origin
+    echo "Cloned $src -> $base (committed history only; remote removed)"
+  fi
+  if [ -n "$(git --no-optional-locks -C "$src" status --porcelain 2>/dev/null)" ]; then
+    echo "NOTE: $src has uncommitted changes. They are NOT in the clone."
+  fi
+
+  # 2. Refresh the clone from the source (committed work only), then a new worktree on a new branch
+  git -C "$base" fetch -q "$src" "+HEAD:refs/heads/rig-src" || { echo "Fetch from source failed"; exit 1; }
+  echo "Source commit: $(git -C "$base" rev-parse --short rig-src) ($(git -C "$base" log -1 --format=%s rig-src | cut -c1-60))"
+  local n=1
+  while [ -e "$RIG/work/${name}-build-$(printf '%03d' $n)" ]; do n=$((n+1)); done
+  n="$(printf '%03d' $n)"
+  local wt="$RIG/work/${name}-build-$n"
+  git -C "$base" worktree add -q "$wt" -b "build/$n" rig-src || { echo "worktree failed"; exit 1; }
+  local common; common="$(cd "$wt" && git rev-parse --git-common-dir)"
+  mkdir -p "$common/info"
+  printf '.claude/\nRIG-BRIEF.md\n' >> "$common/info/exclude"
+
+  # 3. Strict settings + hooks (merge, never overwrite)
+  cmd_add --strict "$wt" "$name" | head -1
+
+  # 4. Brief
+  if [ -f "$task" ]; then cp "$task" "$wt/RIG-BRIEF.md"; else printf '# Task\n\n%s\n' "$task" > "$wt/RIG-BRIEF.md"; fi
+  echo "Worktree: $wt  (branch build/$n)"
+  echo "Brief:    $wt/RIG-BRIEF.md"
+  echo "Report will go to: $RIG/reports/build-$n.md"
+
+  [ "${RIG_NO_START:-}" = "1" ] && { echo "(RIG_NO_START=1: not starting Claude)"; return 0; }
+  bash "$RIG/start-rig.sh" dashboard || exit 1
+  echo "Starting the lead in tmux session 'rig'. The lead will show a plan and wait for your approval."
+  exec tmux new-session -A -s rig -c "$wt" "claude --agent rig-lead --add-dir $RIG/reports -- 'Follow RIG-BRIEF.md in this folder. Start with step 1 (check the sandbox), then plan, then wait for my approval.'"
+}
+
+cmd_test() {
+  bash "$RIG/tests/selftest-guards.sh" || exit 1
+  if up http://localhost:4000/health; then
+    echo; bash "$RIG/tests/selftest-hooks.sh"
+  else
+    echo; echo "(dashboard is not running: skipped the event-delivery check; run 'rig start dashboard' first to include it)"
+  fi
+}
+
+cmd_audit() {
+  [ -n "${1:-}" ] || { echo "Usage: rig audit <app-name>   (the name you used with rig add, e.g. the repo folder name)"; exit 1; }
+  up http://localhost:4000/health || { echo "Dashboard is not running (rig start dashboard). Events are kept between runs."; exit 1; }
+  python3 "$RIG/tools/audit-run.py" "$1"
+}
+
+cmd_reauthor() { bash "$RIG/tools/reauthor.sh" "$@"; }
+
+cmd_logs() {
+  tmux has-session -t obs 2>/dev/null || { echo "Dashboard is not running."; exit 1; }
+  echo "(Ctrl+C stops following; the dashboard keeps running)"
+  while true; do tmux capture-pane -p -t obs -S -30 | tail -30; sleep 3; echo ----; done
+}
+
+cmd_clear() {
+  read -r -p "Erase ALL dashboard history? Type yes: " a
+  [ "$a" = "yes" ] || { echo "Cancelled."; exit 0; }
+  bash "$RIG/stop-rig.sh" >/dev/null 2>&1
+  rm -f "$OBS"/apps/server/events.db "$OBS"/apps/server/events.db-wal "$OBS"/apps/server/events.db-shm
+  echo "History erased. Start again with: rig start"
+}
+
+case "${1:-help}" in
+  start)    shift; cmd_start "$@" ;;
+  stop)     cmd_stop ;;
+  restart)  cmd_stop; shift; cmd_start "$@" ;;
+  status)   cmd_status ;;
+  open)     cmd_open ;;
+  attach)   cmd_attach ;;
+  team)     shift; cmd_team "$@" ;;
+  add)      shift; cmd_add "$@" ;;
+  work)     shift; cmd_work "$@" ;;
+  audit)    shift; cmd_audit "$@" ;;
+  reauthor) shift; cmd_reauthor "$@" ;;
+  test)     cmd_test ;;
+  logs)     cmd_logs ;;
+  clear)    cmd_clear ;;
+  help|-h|--help) cmd_help ;;
+  *) echo "Unknown word: $1"; echo; cmd_help; exit 1 ;;
+esac

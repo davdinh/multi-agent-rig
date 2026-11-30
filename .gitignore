@@ -1,0 +1,11 @@
+# local runtime data, never commit
+logs/
+work/
+reports/
+observability/
+installers/
+hooked-projects.txt
+*.bak-*
+*.new
+__pycache__/
+.env

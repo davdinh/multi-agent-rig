@@ -1,0 +1,5 @@
+# Shell scripts must keep Unix line endings, or they break in Ubuntu.
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+bin/* text eol=lf
